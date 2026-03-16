@@ -32,17 +32,22 @@ static const COLORREF CLR_TAG_PEND = RGB(245, 158, 11);
 static const COLORREF CLR_TAG_EXEC = RGB(59, 130, 246);
 static const COLORREF CLR_TAG_DONE = RGB(16, 163, 127);
 static const COLORREF CLR_TAG_DEL  = RGB(220, 38, 38);
+static const COLORREF CLR_AI_BG    = RGB(255, 255, 255);
+static const COLORREF CLR_AI_BDR   = RGB(16, 163, 127);
+static const COLORREF CLR_USR_BG   = RGB(244, 244, 245);
 
 // ============================================================
 // 数据
 // ============================================================
 
 enum class Status { PENDING, EXECUTING, SENT, EDITED, DELETED };
+enum class Role   { USER, ASSISTANT };
 
 struct ChatItem {
     std::wstring text;
     std::wstring time_str;
     Status       status;
+    Role         role = Role::USER;
 };
 
 // ============================================================
@@ -51,6 +56,8 @@ struct ChatItem {
 
 struct App {
     fs::path oneshot_path;
+    fs::path log_path;
+    std::streamoff log_offset = 0;
     HWND  hwnd       = nullptr;
     HWND  hwnd_list  = nullptr;
     HWND  hwnd_edit  = nullptr;
@@ -61,6 +68,7 @@ struct App {
     HFONT font_tag   = nullptr;
     HBRUSH br_bg     = nullptr;
     HBRUSH br_msg    = nullptr;
+    HBRUSH br_ai     = nullptr;
     HBRUSH br_bar    = nullptr;
     bool send_hover  = false;
     bool send_press  = false;
@@ -213,6 +221,67 @@ static void refresh_statuses() {
     // If no pending found but there's an executing, it's still executing
 }
 
+static std::wstring parse_time_from_log(const std::string& line) {
+    // "[2026-03-16 18:22:06] [AI_REQUEST] ..." → "18:22"
+    auto p1 = line.find(' ');
+    if (p1 == std::string::npos) return now_str();
+    auto p2 = line.find(']', p1);
+    if (p2 == std::string::npos) return now_str();
+    std::string ts = line.substr(p1 + 1, p2 - p1 - 1);
+    // ts = "18:22:06"
+    if (ts.size() >= 5) {
+        std::wstring w = utf8_to_wide(ts.substr(0, 5));
+        return w;
+    }
+    return now_str();
+}
+
+static std::string extract_log_content(const std::string& line) {
+    // "[2026-03-16 18:22:06] [AI_REQUEST] content..." → "content..."
+    size_t p = line.find("] [");
+    if (p == std::string::npos) return "";
+    p = line.find("] ", p + 2);
+    if (p == std::string::npos) return "";
+    return line.substr(p + 2);
+}
+
+static bool load_new_ai_replies() {
+    if (!fs::exists(app.log_path)) return false;
+    std::ifstream in(app.log_path, std::ios::binary);
+    if (!in) return false;
+
+    in.seekg(0, std::ios::end);
+    std::streamoff end = in.tellg();
+    if (end <= app.log_offset) return false;
+
+    in.seekg(app.log_offset);
+    bool added = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+
+        if (line.find("[AI_REQUEST]") != std::string::npos) {
+            std::string content = extract_log_content(line);
+            if (content.empty()) continue;
+            // Skip noise like "Task worker ready" / "Awaiting" / "Retrying"
+            if (content.find("worker ready") != std::string::npos) continue;
+            if (content.find("Awaiting") != std::string::npos) continue;
+            if (content.find("Requesting next task") != std::string::npos) continue;
+            if (content.find("retry") != std::string::npos || content.find("Retry") != std::string::npos) continue;
+            if (content.find("Next task requested") != std::string::npos) continue;
+            if (content.find("timed out") != std::string::npos) continue;
+
+            std::wstring wtext = utf8_to_wide(content);
+            if (wtext.size() > 500) wtext = wtext.substr(0, 497) + L"...";
+            g_chat.push_back({ wtext, parse_time_from_log(line), Status::SENT, Role::ASSISTANT });
+            added = true;
+        }
+    }
+    app.log_offset = end;
+    return added;
+}
+
 static int file_idx_for(int chat_idx) {
     int fi = 0;
     for (int i = 0; i < chat_idx; i++)
@@ -227,10 +296,11 @@ static int file_idx_for(int chat_idx) {
 static int item_height(int idx, int w) {
     if (idx < 0 || idx >= (int)g_chat.size()) return dpi_scale(50);
     auto& item = g_chat[idx];
-    int mx = dpi_scale(40);
+    bool is_ai = (item.role == Role::ASSISTANT);
+    int mx = dpi_scale(is_ai ? 20 : 40);
     int px = dpi_scale(16);
-    int bw = w - mx * 2;
-    int tw = bw - px * 2;
+    int max_bw = (int)(w * 0.75);
+    int tw = max_bw - px * 2;
     if (tw < dpi_scale(60)) tw = dpi_scale(60);
 
     HDC hdc = GetDC(app.hwnd_list);
@@ -281,51 +351,86 @@ static void paint_item(DRAWITEMSTRUCT* dis) {
     if (dis->itemID >= (UINT)g_chat.size()) return;
     auto& item = g_chat[dis->itemID];
     bool sel = (dis->itemState & ODS_SELECTED) != 0;
+    bool is_ai = (item.role == Role::ASSISTANT);
 
-    COLORREF bg = sel ? CLR_SEL : CLR_BG;
-    HBRUSH bbr = CreateSolidBrush(bg);
+    COLORREF row_bg = sel ? CLR_SEL : CLR_BG;
+    HBRUSH bbr = CreateSolidBrush(row_bg);
     FillRect(dis->hDC, &dis->rcItem, bbr);
     DeleteObject(bbr);
 
-    int mx = dpi_scale(40);
     int px = dpi_scale(16);
     int py = dpi_scale(12);
-    int r = dpi_scale(16);
+    int r  = dpi_scale(16);
+    int item_w = dis->rcItem.right - dis->rcItem.left;
+    int max_bw = (int)(item_w * 0.75);
 
-    RECT bubble = {
-        dis->rcItem.left + mx, dis->rcItem.top + dpi_scale(6),
-        dis->rcItem.right - mx, dis->rcItem.bottom - dpi_scale(6)
-    };
-    draw_rounded_rect(dis->hDC, bubble, r, CLR_MSG_BG, CLR_MSG_BG);
+    // Measure text to size bubble
+    HDC hdc = dis->hDC;
+    SelectObject(hdc, app.font);
+    int tw = max_bw - px * 2;
+    if (tw < dpi_scale(60)) tw = dpi_scale(60);
+    RECT mrc = {0, 0, tw, 0};
+    DrawTextW(hdc, item.text.c_str(), -1, &mrc, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL);
+    int text_h = mrc.bottom;
+    int text_w = mrc.right;
 
-    SetBkMode(dis->hDC, TRANSPARENT);
+    int bubble_w = text_w + px * 2;
+    if (bubble_w > max_bw) bubble_w = max_bw;
+    int min_w = dpi_scale(120);
+    if (bubble_w < min_w) bubble_w = min_w;
+
+    int tag_h = dpi_scale(22);
+    int bubble_h = text_h + py * 2 + tag_h;
+
+    RECT bubble;
+    if (is_ai) {
+        // Left-aligned
+        int ml = dpi_scale(16);
+        bubble = { dis->rcItem.left + ml, dis->rcItem.top + dpi_scale(6),
+                   dis->rcItem.left + ml + bubble_w, dis->rcItem.top + dpi_scale(6) + bubble_h };
+    } else {
+        // Right-aligned
+        int mr = dpi_scale(16);
+        bubble = { dis->rcItem.right - mr - bubble_w, dis->rcItem.top + dpi_scale(6),
+                   dis->rcItem.right - mr, dis->rcItem.top + dpi_scale(6) + bubble_h };
+    }
+
+    COLORREF bub_fill = is_ai ? CLR_AI_BG : CLR_USR_BG;
+    COLORREF bub_bdr  = is_ai ? CLR_AI_BDR : CLR_USR_BG;
+    draw_rounded_rect(hdc, bubble, r, bub_fill, bub_bdr, is_ai ? 2 : 0);
+
+    SetBkMode(hdc, TRANSPARENT);
 
     RECT text_rc = { bubble.left + px, bubble.top + py,
-                     bubble.right - px, bubble.bottom - py - dpi_scale(22) };
-    SetTextColor(dis->hDC, CLR_TEXT);
-    SelectObject(dis->hDC, app.font);
-    DrawTextW(dis->hDC, item.text.c_str(), -1, &text_rc, DT_WORDBREAK | DT_EDITCONTROL);
+                     bubble.right - px, bubble.bottom - py - tag_h };
+    SetTextColor(hdc, CLR_TEXT);
+    SelectObject(hdc, app.font);
+    DrawTextW(hdc, item.text.c_str(), -1, &text_rc, DT_WORDBREAK | DT_EDITCONTROL);
 
     int tag_y = bubble.bottom - py - dpi_scale(16);
 
-    SelectObject(dis->hDC, app.font_sm);
-    SetTextColor(dis->hDC, CLR_TEXT_SEC);
+    SelectObject(hdc, app.font_sm);
+    SetTextColor(hdc, CLR_TEXT_SEC);
     RECT time_rc = { bubble.left + px, tag_y, bubble.left + px + dpi_scale(60), bubble.bottom - py + dpi_scale(4) };
-    DrawTextW(dis->hDC, item.time_str.c_str(), -1, &time_rc, DT_SINGLELINE | DT_VCENTER);
+    DrawTextW(hdc, item.time_str.c_str(), -1, &time_rc, DT_SINGLELINE | DT_VCENTER);
 
-    const wchar_t* tag_text = L"";
-    COLORREF tag_bg = 0, tag_fg = RGB(255,255,255);
-    switch (item.status) {
-        case Status::PENDING:   tag_text = L"\u23F3 pending";    tag_bg = CLR_TAG_PEND; break;
-        case Status::EXECUTING: tag_text = L"\u25B6 executing";  tag_bg = CLR_TAG_EXEC; break;
-        case Status::SENT:      tag_text = L"\u2713 completed";  tag_bg = CLR_TAG_DONE; break;
-        case Status::EDITED:    tag_text = L"\u270E edited";     tag_bg = CLR_TAG_PEND; break;
-        case Status::DELETED:   tag_text = L"\u2717 deleted";    tag_bg = CLR_TAG_DEL;  break;
+    if (is_ai) {
+        draw_status_tag(hdc, bubble.right - px - dpi_scale(36), tag_y,
+                        L"\u2728 AI", CLR_ACCENT, RGB(255, 255, 255));
+    } else {
+        const wchar_t* tag_text = L"";
+        COLORREF tag_bg = 0, tag_fg = RGB(255,255,255);
+        switch (item.status) {
+            case Status::PENDING:   tag_text = L"\u23F3 pending";    tag_bg = CLR_TAG_PEND; break;
+            case Status::EXECUTING: tag_text = L"\u25B6 executing";  tag_bg = CLR_TAG_EXEC; break;
+            case Status::SENT:      tag_text = L"\u2713 completed";  tag_bg = CLR_TAG_DONE; break;
+            case Status::EDITED:    tag_text = L"\u270E edited";     tag_bg = CLR_TAG_PEND; break;
+            case Status::DELETED:   tag_text = L"\u2717 deleted";    tag_bg = CLR_TAG_DEL;  break;
+        }
+        SIZE tsz; GetTextExtentPoint32W(hdc, tag_text, (int)wcslen(tag_text), &tsz);
+        int tag_x = bubble.right - px - tsz.cx - dpi_scale(16);
+        draw_status_tag(hdc, tag_x, tag_y, tag_text, tag_bg, tag_fg);
     }
-
-    SIZE tsz; GetTextExtentPoint32W(dis->hDC, tag_text, (int)wcslen(tag_text), &tsz);
-    int tag_x = bubble.right - px - tsz.cx - dpi_scale(16);
-    draw_status_tag(dis->hDC, tag_x, tag_y, tag_text, tag_bg, tag_fg);
 }
 
 // ============================================================
@@ -368,7 +473,7 @@ static void do_submit() {
     std::wstring d = text;
     for (auto& c : d) if (c == L'\r' || c == L'\n') c = L' ';
     if (d.size() > 300) d = d.substr(0, 297) + L"...";
-    g_chat.push_back({ d, now_str(), Status::PENDING });
+    g_chat.push_back({ d, now_str(), Status::PENDING, Role::USER });
     SetWindowTextW(app.hwnd_edit, L"");
     SetFocus(app.hwnd_edit);
     rebuild(); remeasure(); scroll_end();
@@ -478,6 +583,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app.hwnd = hwnd;
         app.br_bg  = CreateSolidBrush(CLR_BG);
         app.br_msg = CreateSolidBrush(CLR_MSG_BG);
+        app.br_ai  = CreateSolidBrush(CLR_AI_BG);
         app.br_bar = CreateSolidBrush(CLR_BAR_BG);
 
         NONCLIENTMETRICSW ncm = {}; ncm.cbSize = sizeof(ncm);
@@ -525,23 +631,35 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         auto rules = auto_reply_load(app.oneshot_path);
         for (auto& r : rules)
-            g_chat.push_back({ utf8_to_wide(r.text), now_str(), Status::PENDING });
+            g_chat.push_back({ utf8_to_wide(r.text), now_str(), Status::PENDING, Role::USER });
+
+        // Seek to end of existing log to avoid loading old history
+        if (fs::exists(app.log_path)) {
+            std::ifstream probe(app.log_path, std::ios::binary | std::ios::ate);
+            if (probe) app.log_offset = probe.tellg();
+        }
+
         if (!g_chat.empty()) { rebuild(); remeasure(); scroll_end(); }
 
-        SetTimer(hwnd, IDT_POLL, 2000, nullptr);
+        SetTimer(hwnd, IDT_POLL, 1000, nullptr);
         return 0;
     }
 
     case WM_TIMER: {
         if (wp != IDT_POLL) break;
         int old_p = pending_count();
+        int old_n = (int)g_chat.size();
         refresh_statuses();
+        bool ai_added = load_new_ai_replies();
         int new_p = pending_count();
-        if (old_p != new_p) { rebuild(); remeasure(); }
+        int new_n = (int)g_chat.size();
+        if (old_p != new_p || old_n != new_n) {
+            rebuild(); remeasure();
+            if (ai_added) scroll_end();
+        }
 
         std::wstring t = L"Task Queue";
-        int total_p = new_p;
-        if (total_p > 0) t += L" \u2014 " + std::to_wstring(total_p) + L" pending";
+        if (new_p > 0) t += L" \u2014 " + std::to_wstring(new_p) + L" pending";
         SetWindowTextW(app.hwnd, t.c_str());
         return 0;
     }
@@ -625,6 +743,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT cp = pt; ScreenToClient(app.hwnd_list, &cp);
             int idx = LOWORD(SendMessageW(app.hwnd_list, LB_ITEMFROMPOINT, 0, MAKELPARAM(cp.x, cp.y)));
             if (idx >= 0 && idx < (int)g_chat.size()
+                && g_chat[idx].role == Role::USER
                 && (g_chat[idx].status == Status::PENDING || g_chat[idx].status == Status::EXECUTING)) {
                 SendMessageW(app.hwnd_list, LB_SETCURSEL, idx, 0);
                 HMENU m = CreatePopupMenu();
@@ -657,6 +776,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (app.font_tag) DeleteObject(app.font_tag);
         if (app.br_bg) DeleteObject(app.br_bg);
         if (app.br_msg) DeleteObject(app.br_msg);
+        if (app.br_ai) DeleteObject(app.br_ai);
         if (app.br_bar) DeleteObject(app.br_bar);
         PostQuitMessage(0); return 0;
     }
@@ -678,6 +798,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     else { wchar_t ep[MAX_PATH]; GetModuleFileNameW(nullptr, ep, MAX_PATH); dir = fs::path(ep).parent_path(); }
     if (argv) LocalFree(argv);
     app.oneshot_path = dir / "auto_reply_oneshot.txt";
+    app.log_path     = dir / "feedback_log.txt";
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc); wc.lpfnWndProc = wnd_proc; wc.hInstance = hInst;
