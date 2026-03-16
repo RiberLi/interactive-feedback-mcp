@@ -1,5 +1,6 @@
 // MCP 服务端 - 通过 stdio 与 Cursor 进行 JSON-RPC 通信
 #include <windows.h>
+#include <tlhelp32.h>
 #include <string>
 #include <vector>
 #include <ctime>
@@ -29,6 +30,9 @@ static HANDLE   g_stdout = INVALID_HANDLE_VALUE;
 
 static std::vector<PendingRequest> g_pending;
 static int g_loop_index = 0;
+
+static bool is_process_running(const wchar_t* exe_name);
+static void ensure_taskqueue_gui(const fs::path& exe_dir);
 
 // ============================================================
 // Transport: JSON-RPC 收发
@@ -195,6 +199,8 @@ static void proto_tools_call(const json& msg)
     std::string summary = msg["params"]["arguments"].value("summary", "");
     log_write("AI_REQUEST", summary);
 
+    ensure_taskqueue_gui(g_exe_dir);
+
     PendingRequest req;
     req.id = msg["id"];
 
@@ -358,6 +364,48 @@ static DWORD WINAPI config_watch_proc(LPVOID param)
 // ============================================================
 // 主循环
 // ============================================================
+
+static bool is_process_running(const wchar_t* exe_name)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exe_name) == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static void ensure_taskqueue_gui(const fs::path& exe_dir)
+{
+    if (is_process_running(L"taskqueue-gui.exe"))
+        return;
+
+    fs::path gui_path = exe_dir / "taskqueue-gui.exe";
+    if (!fs::exists(gui_path))
+        return;
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+
+    std::wstring cmd = L"\"" + gui_path.wstring() + L"\"";
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr,
+                       FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
 
 int main()
 {
