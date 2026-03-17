@@ -167,6 +167,11 @@ static bool write_rules(const std::vector<AutoReplyRule>& rules) {
     return out.good();
 }
 
+static void signal_oneshot() {
+    HANDLE evt = OpenEventW(EVENT_MODIFY_STATE, FALSE, ONESHOT_SIGNAL_EVENT);
+    if (evt) { SetEvent(evt); CloseHandle(evt); }
+}
+
 static bool append_task(const std::string& task) {
     Lock lock; if (!lock) return false;
     bool nl = false;
@@ -176,7 +181,9 @@ static bool append_task(const std::string& task) {
     if (!out) return false;
     if (nl) out << '\n';
     out << "0|" << task << '\n';
-    return out.good();
+    out.close();
+    signal_oneshot();
+    return true;
 }
 
 static bool remove_at(int idx) {

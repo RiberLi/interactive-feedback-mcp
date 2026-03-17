@@ -10,6 +10,8 @@ namespace fs = std::filesystem;
 static const UINT WM_FEEDBACK_TIMEOUT   = WM_USER + 100;
 static const UINT WM_FEEDBACK_CANCELLED = WM_USER + 101;
 
+static const wchar_t* ONESHOT_SIGNAL_EVENT = L"Global\\FeedbackMCP_OneshotSignal";
+
 // ============================================================
 // 编码转换
 // ============================================================

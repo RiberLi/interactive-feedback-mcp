@@ -437,11 +437,14 @@ int main()
     HANDLE config_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     CreateThread(nullptr, 0, config_watch_proc, config_event, 0, nullptr);
 
+    HANDLE oneshot_event = CreateEventW(nullptr, FALSE, FALSE, ONESHOT_SIGNAL_EVENT);
+
     while (true) {
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
         handles[0] = reader.event;
         handles[1] = config_event;
-        DWORD gui_base = 2;
+        handles[2] = oneshot_event;
+        DWORD gui_base = 3;
         DWORD handle_count = gui_base;
 
         for (auto& s : g_pending) {
