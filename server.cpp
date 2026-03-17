@@ -208,11 +208,18 @@ static void proto_tools_call(const json& msg)
     bool from_oneshot;
     if (auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot)) {
         if (rule.timeout_seconds == 0) {
-            if (from_oneshot)
+            std::string combined = rule.text;
+            if (from_oneshot) {
                 auto_reply_consume_oneshot(g_exe_dir);
-            else
+                while (auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot)
+                       && from_oneshot && rule.timeout_seconds == 0) {
+                    combined += "\n---\n" + rule.text;
+                    auto_reply_consume_oneshot(g_exe_dir);
+                }
+            } else {
                 ++g_loop_index;
-            request_respond(req, rule.text, "AUTO_REPLY");
+            }
+            request_respond(req, combined, "AUTO_REPLY");
             return;
         }
         // Non-zero timeout: wait for auto-reply or config change, no GUI
@@ -300,7 +307,10 @@ static DWORD calc_auto_reply_timeout()
     AutoReplyRule rule;
     bool oneshot;
     if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot))
-        return INFINITE;
+        return 500;
+
+    if (rule.timeout_seconds == 0)
+        return 0;
 
     int elapsed = (int)((GetTickCount64() - g_pending.front().created_at) / 1000);
     int remaining = rule.timeout_seconds - elapsed;
@@ -456,13 +466,11 @@ int main()
         if (eof)
             break;
 
-        if (signaled == reader.event) {
-            // stdin 已在上面处理
-        }
-        else if (signaled == config_event || wait_result == WAIT_TIMEOUT) {
+        if (!g_pending.empty()) {
             handle_auto_reply_timeout();
         }
-        else if (signaled_idx >= gui_base && signaled_idx < handle_count) {
+
+        if (signaled_idx >= gui_base && signaled_idx < handle_count) {
             handle_gui_exit(signaled);
         }
     }
