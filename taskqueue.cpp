@@ -438,10 +438,12 @@ static void paint_item(DRAWITEMSTRUCT* dis) {
 // ============================================================
 
 static void rebuild() {
+    int top = (int)SendMessageW(app.hwnd_list, LB_GETTOPINDEX, 0, 0);
     SendMessageW(app.hwnd_list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(app.hwnd_list, LB_RESETCONTENT, 0, 0);
     for (size_t i = 0; i < g_chat.size(); ++i)
         SendMessageW(app.hwnd_list, LB_ADDSTRING, 0, (LPARAM)L"");
+    if (top >= 0) SendMessageW(app.hwnd_list, LB_SETTOPINDEX, (WPARAM)top, 0);
     SendMessageW(app.hwnd_list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(app.hwnd_list, nullptr, TRUE);
 }
