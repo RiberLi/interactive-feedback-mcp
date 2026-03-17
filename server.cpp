@@ -314,7 +314,9 @@ static DWORD calc_auto_reply_timeout()
 
     int elapsed = (int)((GetTickCount64() - g_pending.front().created_at) / 1000);
     int remaining = rule.timeout_seconds - elapsed;
-    return (remaining > 0) ? (DWORD)(remaining * 1000) : 0;
+    if (remaining <= 0) return 0;
+    DWORD ms = (DWORD)(remaining * 1000);
+    return (ms > 500) ? 500 : ms;
 }
 
 static void handle_gui_exit(HANDLE exited)
