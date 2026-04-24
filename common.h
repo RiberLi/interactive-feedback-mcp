@@ -4,6 +4,7 @@
 #include <fstream>
 #include <filesystem>
 #include <vector>
+#include "json.hpp"
 
 namespace fs = std::filesystem;
 
@@ -11,6 +12,131 @@ static const UINT WM_FEEDBACK_TIMEOUT   = WM_USER + 100;
 static const UINT WM_FEEDBACK_CANCELLED = WM_USER + 101;
 
 static const wchar_t* ONESHOT_SIGNAL_EVENT = L"Global\\FeedbackMCP_OneshotSignal";
+
+// ============================================================
+// Session 管理
+// ============================================================
+
+struct SessionInfo {
+    DWORD       pid = 0;
+    std::string name;
+    std::string log_file;
+    std::string oneshot_file;
+    std::string event_name;
+    std::string mutex_name;
+};
+
+inline fs::path session_registry_path(const fs::path& exe_dir) {
+    return exe_dir / "sessions_registry.json";
+}
+
+inline std::vector<SessionInfo> session_registry_load(const fs::path& exe_dir) {
+    std::vector<SessionInfo> sessions;
+    auto path = session_registry_path(exe_dir);
+    std::ifstream in(path);
+    if (!in) return sessions;
+    try {
+        auto j = nlohmann::json::parse(in);
+        for (auto& item : j) {
+            SessionInfo s;
+            s.pid          = item.value("pid", (DWORD)0);
+            s.name         = item.value("name", "");
+            s.log_file     = item.value("log_file", "");
+            s.oneshot_file = item.value("oneshot_file", "");
+            s.event_name   = item.value("event_name", "");
+            s.mutex_name   = item.value("mutex_name", "");
+            sessions.push_back(std::move(s));
+        }
+    } catch (...) {}
+    return sessions;
+}
+
+inline bool session_registry_save(const fs::path& exe_dir, const std::vector<SessionInfo>& sessions) {
+    auto path = session_registry_path(exe_dir);
+    nlohmann::json j = nlohmann::json::array();
+    for (auto& s : sessions) {
+        j.push_back({
+            {"pid", s.pid}, {"name", s.name},
+            {"log_file", s.log_file}, {"oneshot_file", s.oneshot_file},
+            {"event_name", s.event_name}, {"mutex_name", s.mutex_name}
+        });
+    }
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return false;
+    out << j.dump(2);
+    return out.good();
+}
+
+inline SessionInfo session_make(DWORD pid, const std::string& project_dir = "") {
+    std::string suffix = std::to_string(pid);
+    std::string name = "session-" + suffix;
+    if (!project_dir.empty()) {
+        fs::path p(project_dir);
+        name = p.filename().u8string();
+        if (name.empty() && p.has_parent_path())
+            name = p.parent_path().filename().u8string();
+        if (name.empty()) name = "session-" + suffix;
+    }
+    SessionInfo s;
+    s.pid          = pid;
+    s.name         = name;
+    s.log_file     = "feedback_log_" + suffix + ".txt";
+    s.oneshot_file = "auto_reply_oneshot_" + suffix + ".txt";
+    s.event_name   = "Global\\FeedbackMCP_Signal_" + suffix;
+    s.mutex_name   = "Global\\FeedbackMCP_Mutex_" + suffix;
+    return s;
+}
+
+inline bool session_register(const fs::path& exe_dir, const SessionInfo& info) {
+    HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\FeedbackMCP_Registry");
+    if (!mx) return false;
+    WaitForSingleObject(mx, 5000);
+
+    auto sessions = session_registry_load(exe_dir);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+        [&](const SessionInfo& s) { return s.pid == info.pid; }), sessions.end());
+    sessions.push_back(info);
+    bool ok = session_registry_save(exe_dir, sessions);
+
+    ReleaseMutex(mx);
+    CloseHandle(mx);
+    return ok;
+}
+
+inline void session_unregister(const fs::path& exe_dir, DWORD pid) {
+    HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\FeedbackMCP_Registry");
+    if (!mx) return;
+    WaitForSingleObject(mx, 5000);
+
+    auto sessions = session_registry_load(exe_dir);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+        [&](const SessionInfo& s) { return s.pid == pid; }), sessions.end());
+    session_registry_save(exe_dir, sessions);
+
+    ReleaseMutex(mx);
+    CloseHandle(mx);
+}
+
+inline void session_cleanup_dead(const fs::path& exe_dir) {
+    HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\FeedbackMCP_Registry");
+    if (!mx) return;
+    WaitForSingleObject(mx, 5000);
+
+    auto sessions = session_registry_load(exe_dir);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+        [](const SessionInfo& s) {
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, s.pid);
+            if (!h) return true;
+            DWORD code = 0;
+            GetExitCodeProcess(h, &code);
+            CloseHandle(h);
+            return code != STILL_ACTIVE;
+        }), sessions.end());
+    session_registry_save(exe_dir, sessions);
+
+    ReleaseMutex(mx);
+    CloseHandle(mx);
+}
 
 // ============================================================
 // 编码转换
@@ -178,9 +304,10 @@ inline std::vector<AutoReplyRule> auto_reply_load(const fs::path& path)
 }
 
 inline bool auto_reply_peek(const fs::path& exe_dir, int loop_index,
-                            AutoReplyRule& rule, bool& from_oneshot)
+                            AutoReplyRule& rule, bool& from_oneshot,
+                            const std::string& oneshot_filename = "auto_reply_oneshot.txt")
 {
-    auto oneshot = auto_reply_load(exe_dir / "auto_reply_oneshot.txt");
+    auto oneshot = auto_reply_load(exe_dir / oneshot_filename);
     if (!oneshot.empty()) {
         rule = oneshot[0];
         from_oneshot = true;
@@ -196,9 +323,11 @@ inline bool auto_reply_peek(const fs::path& exe_dir, int loop_index,
     return true;
 }
 
-inline void auto_reply_consume_oneshot(const fs::path& exe_dir)
+inline void auto_reply_consume_oneshot(const fs::path& exe_dir,
+                                       const std::string& oneshot_filename = "auto_reply_oneshot.txt",
+                                       const std::wstring& mutex_name = L"Global\\FeedbackMCP_Oneshot")
 {
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Global\\FeedbackMCP_Oneshot");
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
     if (!mutex)
         return;
 
@@ -208,7 +337,7 @@ inline void auto_reply_consume_oneshot(const fs::path& exe_dir)
         return;
     }
 
-    fs::path path = exe_dir / "auto_reply_oneshot.txt";
+    fs::path path = exe_dir / oneshot_filename;
     std::ifstream in(path);
     if (in) {
         std::vector<std::string> lines;
@@ -236,4 +365,30 @@ inline void auto_reply_consume_oneshot(const fs::path& exe_dir)
 
     ReleaseMutex(mutex);
     CloseHandle(mutex);
+}
+
+inline std::vector<AutoReplyRule> auto_reply_consume_all_oneshot(const fs::path& exe_dir,
+                                       const std::string& oneshot_filename = "auto_reply_oneshot.txt",
+                                       const std::wstring& mutex_name = L"Global\\FeedbackMCP_Oneshot")
+{
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
+    if (!mutex)
+        return {};
+
+    DWORD wait = WaitForSingleObject(mutex, 5000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        CloseHandle(mutex);
+        return {};
+    }
+
+    fs::path path = exe_dir / oneshot_filename;
+    auto rules = auto_reply_load(path);
+
+    if (!rules.empty()) {
+        std::ofstream out(path, std::ios::trunc | std::ios::binary);
+    }
+
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return rules;
 }

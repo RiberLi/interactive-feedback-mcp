@@ -4,6 +4,9 @@
 #include <string>
 #include <vector>
 #include <ctime>
+#include <cstdlib>
+#include <random>
+#include <chrono>
 #include "json.hpp"
 #include "common.h"
 
@@ -25,14 +28,28 @@ struct PendingRequest {
 // 全局状态
 // ============================================================
 
+static const int IDLE_MATH_TIMEOUT_SEC = 180;
+
 static fs::path g_exe_dir;
 static HANDLE   g_stdout = INVALID_HANDLE_VALUE;
 
 static std::vector<PendingRequest> g_pending;
 static int g_loop_index = 0;
 
+static std::string generate_math_question()
+{
+    static std::mt19937 rng(static_cast<unsigned>(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::uniform_int_distribution<int> dist(1, 100);
+    int a = dist(rng), b = dist(rng);
+    return std::to_string(a) + " + " + std::to_string(b) + " = ?";
+}
+
+static SessionInfo g_session;
+static bool g_session_registered = false;
+
 static bool is_process_running(const wchar_t* exe_name);
-static void ensure_taskqueue_gui(const fs::path& exe_dir);
+static bool ensure_taskqueue_gui(const fs::path& exe_dir);
 
 // ============================================================
 // Transport: JSON-RPC 收发
@@ -119,8 +136,9 @@ static void log_write(const std::string& source, const std::string& content)
     std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
     std::string line = "[" + std::string(ts) + "] [" + source + "] " + content + "\n";
 
+    std::string log_name = g_session.log_file.empty() ? "feedback_log.txt" : g_session.log_file;
     HANDLE hFile = CreateFileW(
-        (g_exe_dir / "feedback_log.txt").c_str(),
+        (g_exe_dir / log_name).c_str(),
         FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
@@ -197,38 +215,56 @@ static void proto_tools_call(const json& msg)
     }
 
     std::string summary = msg["params"]["arguments"].value("summary", "");
+    std::string proj_dir = msg["params"]["arguments"].value("project_directory", "");
+
+    if (!proj_dir.empty() && g_session.name.find("session-") == 0) {
+        g_session = session_make(GetCurrentProcessId(), proj_dir);
+        session_register(g_exe_dir, g_session);
+    }
+
     log_write("AI_REQUEST", summary);
 
-    ensure_taskqueue_gui(g_exe_dir);
+    bool has_taskqueue = ensure_taskqueue_gui(g_exe_dir);
 
     PendingRequest req;
     req.id = msg["id"];
 
+    std::string oneshot_fn = g_session.oneshot_file.empty() ? "auto_reply_oneshot.txt" : g_session.oneshot_file;
+    std::wstring mutex_nm = g_session.mutex_name.empty()
+        ? L"Global\\FeedbackMCP_Oneshot"
+        : utf8_to_wide(g_session.mutex_name);
+
     AutoReplyRule rule;
     bool from_oneshot;
-    if (auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot)) {
+    if (auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot, oneshot_fn)) {
         if (rule.timeout_seconds == 0) {
-            std::string combined = rule.text;
             if (from_oneshot) {
-                auto_reply_consume_oneshot(g_exe_dir);
-                while (auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot)
-                       && from_oneshot && rule.timeout_seconds == 0) {
-                    combined += "\n---\n" + rule.text;
-                    auto_reply_consume_oneshot(g_exe_dir);
+                auto rules = auto_reply_consume_all_oneshot(g_exe_dir, oneshot_fn, mutex_nm);
+                std::string combined;
+                for (auto& r : rules) {
+                    if (!combined.empty()) combined += "\n---\n";
+                    combined += r.text;
                 }
+                if (combined.empty()) combined = rule.text;
+                g_loop_index = 0;
+                request_respond(req, combined, "AUTO_REPLY");
             } else {
                 ++g_loop_index;
+                request_respond(req, rule.text, "AUTO_REPLY");
             }
-            request_respond(req, combined, "AUTO_REPLY");
             return;
         }
-        // Non-zero timeout: wait for auto-reply or config change, no GUI
         req.created_at = GetTickCount64();
         g_pending.push_back(std::move(req));
         return;
     }
 
-    // No auto-reply configured at all: launch GUI for manual feedback
+    if (has_taskqueue) {
+        req.created_at = GetTickCount64();
+        g_pending.push_back(std::move(req));
+        return;
+    }
+
     req.temp_file = make_temp_path();
     std::error_code ec;
     fs::remove(req.temp_file, ec);
@@ -304,10 +340,14 @@ static DWORD calc_auto_reply_timeout()
     if (g_pending.empty())
         return INFINITE;
 
+    std::string oneshot_fn = g_session.oneshot_file.empty() ? "auto_reply_oneshot.txt" : g_session.oneshot_file;
     AutoReplyRule rule;
     bool oneshot;
-    if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot))
-        return 500;
+    if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot, oneshot_fn)) {
+        int elapsed = (int)((GetTickCount64() - g_pending.front().created_at) / 1000);
+        int remaining = IDLE_MATH_TIMEOUT_SEC - elapsed;
+        return (remaining <= 0) ? 0 : (DWORD)(remaining * 1000);
+    }
 
     if (rule.timeout_seconds == 0)
         return 0;
@@ -315,8 +355,7 @@ static DWORD calc_auto_reply_timeout()
     int elapsed = (int)((GetTickCount64() - g_pending.front().created_at) / 1000);
     int remaining = rule.timeout_seconds - elapsed;
     if (remaining <= 0) return 0;
-    DWORD ms = (DWORD)(remaining * 1000);
-    return (ms > 500) ? 500 : ms;
+    return (DWORD)(remaining * 1000);
 }
 
 static void handle_gui_exit(HANDLE exited)
@@ -335,16 +374,56 @@ static void handle_gui_exit(HANDLE exited)
 
 static void handle_auto_reply_timeout()
 {
+    std::string oneshot_fn = g_session.oneshot_file.empty() ? "auto_reply_oneshot.txt" : g_session.oneshot_file;
+    std::wstring mutex_nm = g_session.mutex_name.empty()
+        ? L"Global\\FeedbackMCP_Oneshot"
+        : utf8_to_wide(g_session.mutex_name);
+
     ULONGLONG now = GetTickCount64();
     while (!g_pending.empty()) {
         AutoReplyRule rule;
-        bool oneshot;
-        if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot))
-            break;
+        bool from_oneshot;
+        bool has_rule = auto_reply_peek(g_exe_dir, g_loop_index, rule, from_oneshot, oneshot_fn);
+
         auto& r = g_pending.front();
+
+        if (!has_rule) {
+            int elapsed = (int)((now - r.created_at) / 1000);
+            if (elapsed >= IDLE_MATH_TIMEOUT_SEC) {
+                std::string question = generate_math_question();
+                if (r.gui_pid) {
+                    HWND hwnd = find_window_by_pid(r.gui_pid);
+                    if (hwnd) PostMessage(hwnd, WM_FEEDBACK_TIMEOUT, 0, 0);
+                }
+                request_respond(r, question, "IDLE_MATH");
+                g_pending.erase(g_pending.begin());
+                continue;
+            }
+            break;
+        }
+
+        if (from_oneshot && rule.timeout_seconds == 0) {
+            auto rules = auto_reply_consume_all_oneshot(g_exe_dir, oneshot_fn, mutex_nm);
+            std::string combined;
+            for (auto& ar : rules) {
+                if (!combined.empty()) combined += "\n---\n";
+                combined += ar.text;
+            }
+            if (combined.empty()) combined = rule.text;
+            if (r.gui_pid) {
+                HWND hwnd = find_window_by_pid(r.gui_pid);
+                if (hwnd) PostMessage(hwnd, WM_FEEDBACK_TIMEOUT, 0, 0);
+            }
+            g_loop_index = 0;
+            request_respond(r, combined, "AUTO_REPLY");
+            g_pending.erase(g_pending.begin());
+            continue;
+        }
+
         int elapsed = (int)((now - r.created_at) / 1000);
         if (elapsed < rule.timeout_seconds)
             break;
+
         if (r.gui_pid) {
             HWND hwnd = find_window_by_pid(r.gui_pid);
             if (hwnd)
@@ -352,10 +431,29 @@ static void handle_auto_reply_timeout()
         }
         request_respond(r, rule.text, "AUTO_REPLY");
         g_pending.erase(g_pending.begin());
-        if (oneshot)
-            auto_reply_consume_oneshot(g_exe_dir);
-        else
+        if (from_oneshot)
+            auto_reply_consume_oneshot(g_exe_dir, oneshot_fn, mutex_nm);
+        else {
             ++g_loop_index;
+            // Inject a math question into oneshot for the next feedback call.
+            // Oneshot has priority over loop, so agent gets the math question
+            // immediately on its next interactive_feedback call, keeping the
+            // session alive with meaningful work instead of just "Waiting".
+            fs::path op = g_exe_dir / oneshot_fn;
+            auto existing = auto_reply_load(op);
+            if (existing.empty()) {
+                HANDLE mx = CreateMutexW(nullptr, FALSE, mutex_nm.c_str());
+                if (mx) {
+                    DWORD w = WaitForSingleObject(mx, 3000);
+                    if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+                        std::ofstream out(op, std::ios::app);
+                        if (out) out << "0|" << generate_math_question() << "\n";
+                        ReleaseMutex(mx);
+                    }
+                    CloseHandle(mx);
+                }
+            }
+        }
     }
 }
 
@@ -398,25 +496,27 @@ static bool is_process_running(const wchar_t* exe_name)
     return found;
 }
 
-static void ensure_taskqueue_gui(const fs::path& exe_dir)
+static bool ensure_taskqueue_gui(const fs::path& exe_dir)
 {
     if (is_process_running(L"taskqueue-gui.exe"))
-        return;
+        return true;
 
     fs::path gui_path = exe_dir / "taskqueue-gui.exe";
     if (!fs::exists(gui_path))
-        return;
+        return false;
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
 
-    std::wstring cmd = L"\"" + gui_path.wstring() + L"\"";
+    std::wstring cmd = L"\"" + gui_path.wstring() + L"\" \"" + exe_dir.wstring() + L"\"";
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr,
                        FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        return true;
     }
+    return false;
 }
 
 int main()
@@ -429,6 +529,11 @@ int main()
     g_exe_dir = fs::path(exe_path).parent_path();
     g_stdout  = GetStdHandle(STD_OUTPUT_HANDLE);
 
+    g_session = session_make(GetCurrentProcessId());
+    session_cleanup_dead(g_exe_dir);
+    session_register(g_exe_dir, g_session);
+    g_session_registered = true;
+
     StdinReader reader;
     reader.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     InitializeCriticalSection(&reader.cs);
@@ -437,7 +542,8 @@ int main()
     HANDLE config_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     CreateThread(nullptr, 0, config_watch_proc, config_event, 0, nullptr);
 
-    HANDLE oneshot_event = CreateEventW(nullptr, FALSE, FALSE, ONESHOT_SIGNAL_EVENT);
+    std::wstring event_name = utf8_to_wide(g_session.event_name);
+    HANDLE oneshot_event = CreateEventW(nullptr, FALSE, FALSE, event_name.c_str());
 
     while (true) {
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
@@ -484,6 +590,9 @@ int main()
         TerminateProcess(s.gui_process, 0);
         CloseHandle(s.gui_process);
     }
+
+    if (g_session_registered)
+        session_unregister(g_exe_dir, g_session.pid);
 
     CloseHandle(reader.event);
     DeleteCriticalSection(&reader.cs);
