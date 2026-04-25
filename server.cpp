@@ -5,7 +5,7 @@
 #include <vector>
 #include <ctime>
 #include <cstdlib>
-#include <random>
+
 #include <chrono>
 #include "json.hpp"
 #include "common.h"
@@ -28,22 +28,11 @@ struct PendingRequest {
 // 全局状态
 // ============================================================
 
-static const int IDLE_MATH_TIMEOUT_SEC = 180;
-
 static fs::path g_exe_dir;
 static HANDLE   g_stdout = INVALID_HANDLE_VALUE;
 
 static std::vector<PendingRequest> g_pending;
 static int g_loop_index = 0;
-
-static std::string generate_math_question()
-{
-    static std::mt19937 rng(static_cast<unsigned>(
-        std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::uniform_int_distribution<int> dist(1, 100);
-    int a = dist(rng), b = dist(rng);
-    return std::to_string(a) + " + " + std::to_string(b) + " = ?";
-}
 
 static SessionInfo g_session;
 static bool g_session_registered = false;
@@ -344,9 +333,7 @@ static DWORD calc_auto_reply_timeout()
     AutoReplyRule rule;
     bool oneshot;
     if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot, oneshot_fn)) {
-        int elapsed = (int)((GetTickCount64() - g_pending.front().created_at) / 1000);
-        int remaining = IDLE_MATH_TIMEOUT_SEC - elapsed;
-        return (remaining <= 0) ? 0 : (DWORD)(remaining * 1000);
+        return INFINITE;
     }
 
     if (rule.timeout_seconds == 0)
@@ -388,17 +375,6 @@ static void handle_auto_reply_timeout()
         auto& r = g_pending.front();
 
         if (!has_rule) {
-            int elapsed = (int)((now - r.created_at) / 1000);
-            if (elapsed >= IDLE_MATH_TIMEOUT_SEC) {
-                std::string question = generate_math_question();
-                if (r.gui_pid) {
-                    HWND hwnd = find_window_by_pid(r.gui_pid);
-                    if (hwnd) PostMessage(hwnd, WM_FEEDBACK_TIMEOUT, 0, 0);
-                }
-                request_respond(r, question, "IDLE_MATH");
-                g_pending.erase(g_pending.begin());
-                continue;
-            }
             break;
         }
 
@@ -433,27 +409,8 @@ static void handle_auto_reply_timeout()
         g_pending.erase(g_pending.begin());
         if (from_oneshot)
             auto_reply_consume_oneshot(g_exe_dir, oneshot_fn, mutex_nm);
-        else {
+        else
             ++g_loop_index;
-            // Inject a math question into oneshot for the next feedback call.
-            // Oneshot has priority over loop, so agent gets the math question
-            // immediately on its next interactive_feedback call, keeping the
-            // session alive with meaningful work instead of just "Waiting".
-            fs::path op = g_exe_dir / oneshot_fn;
-            auto existing = auto_reply_load(op);
-            if (existing.empty()) {
-                HANDLE mx = CreateMutexW(nullptr, FALSE, mutex_nm.c_str());
-                if (mx) {
-                    DWORD w = WaitForSingleObject(mx, 3000);
-                    if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
-                        std::ofstream out(op, std::ios::app);
-                        if (out) out << "0|" << generate_math_question() << "\n";
-                        ReleaseMutex(mx);
-                    }
-                    CloseHandle(mx);
-                }
-            }
-        }
     }
 }
 

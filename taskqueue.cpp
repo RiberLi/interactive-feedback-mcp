@@ -5,12 +5,17 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include "common.h"
 #include <ctime>
 #include <map>
 #include <algorithm>
+
+#ifndef EM_SETCUEBANNER
+#define EM_SETCUEBANNER 0x1501
+#endif
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ole32.lib")
@@ -64,6 +69,12 @@ struct SessionData {
     std::streamoff        log_offset = 0;
     int                   unread = 0;
     bool                  alive = true;
+    int                   idle_polls = 0;
+};
+
+struct Command {
+    std::wstring name;
+    std::string prefix;
 };
 
 // ============================================================
@@ -101,12 +112,53 @@ static WNDPROC   g_orig_send = nullptr;
 static WNDPROC   g_orig_sess = nullptr;
 static ULONG_PTR g_gdip      = 0;
 
+static std::vector<Command> g_commands;
+static int g_active_cmd = -1;
+static fs::file_time_type g_cmd_file_time = {};
+static HWND g_hwnd_overlay = nullptr;
+static int g_overlay_idx = -1;
+static bool g_overlay_is_ai = false;
+static HBRUSH g_br_usr = nullptr;
+static WNDPROC g_orig_list = nullptr;
+static WNDPROC g_orig_overlay = nullptr;
+static RECT g_cmd_bar_rect = {};
+static std::vector<RECT> g_cmd_chip_rects;
+
+static std::vector<std::wstring> g_quick_replies;
+static fs::file_time_type g_qr_file_time = {};
+static std::vector<RECT> g_qr_chip_rects;
+static RECT g_qr_bar_rect = {};
+
+static HWND g_hwnd_search = nullptr;
+static bool g_search_visible = false;
+static WNDPROC g_orig_search = nullptr;
+
+static std::map<std::wstring, Gdiplus::Image*> g_img_cache;
+
+struct TaskItem {
+    int id = 0;
+    std::wstring text;
+    std::string status;  // "pending", "running", "done"
+    DWORD session_pid = 0;
+};
+static std::vector<TaskItem> g_shared_tasks;
+static fs::file_time_type g_task_file_time = {};
+static int g_next_task_id = 1;
+
+static std::vector<std::wstring> g_input_history;
+static int g_history_pos = -1;
+static std::wstring g_history_draft;
+
 static const UINT_PTR IDC_SESS = 100;
 static const UINT_PTR IDC_LIST = 101;
 static const UINT_PTR IDC_EDIT = 102;
 static const UINT_PTR IDC_SEND = 103;
+static const UINT_PTR IDC_SEARCH = 104;
 static const UINT_PTR IDT_POLL = 201;
 static const UINT_PTR IDM_SET_PROMPT = 5001;
+static const UINT_PTR IDM_SET_COMMANDS = 5002;
+static const UINT_PTR IDM_SET_QR = 5003;
+static const UINT_PTR IDM_SET_TASKS = 5004;
 
 static std::string load_prompt_prefix() {
     fs::path pp = app.exe_dir / "prompt_prefix.txt";
@@ -126,6 +178,196 @@ static void open_prompt_editor() {
     }
     ShellExecuteW(nullptr, L"open", L"notepad.exe", pp.wstring().c_str(), nullptr, SW_SHOW);
 }
+
+static void load_commands() {
+    fs::path p = app.exe_dir / "commands.json";
+    if (!fs::exists(p)) {
+        nlohmann::json j = nlohmann::json::array();
+        j.push_back({{"name", "kworkflow"}, {"prefix", "/kworkflow"}});
+        j.push_back({{"name", "qa"}, {"prefix", "/qa"}});
+        j.push_back({{"name", "cr"}, {"prefix", "/cr"}});
+        j.push_back({{"name", "analysis"}, {"prefix", "/analysis"}});
+        std::ofstream out(p);
+        if (out) out << j.dump(2);
+    }
+    g_commands.clear();
+    g_active_cmd = -1;
+    std::error_code ec;
+    g_cmd_file_time = fs::last_write_time(p, ec);
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return;
+    try {
+        auto j = nlohmann::json::parse(f);
+        for (auto& item : j) {
+            Command cmd;
+            cmd.name = utf8_to_wide(item.value("name", ""));
+            cmd.prefix = item.value("prefix", "");
+            if (!cmd.name.empty() && !cmd.prefix.empty())
+                g_commands.push_back(std::move(cmd));
+        }
+    } catch (...) {}
+}
+
+static void do_layout(int cw, int ch);
+static void reload_commands_if_changed() {
+    fs::path p = app.exe_dir / "commands.json";
+    if (!fs::exists(p)) return;
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    if (ec || t == g_cmd_file_time) return;
+    load_commands();
+    RECT rc; GetClientRect(app.hwnd, &rc);
+    do_layout(rc.right, rc.bottom);
+}
+
+static void open_commands_editor() {
+    fs::path p = app.exe_dir / "commands.json";
+    if (!fs::exists(p)) {
+        nlohmann::json j = nlohmann::json::array();
+        j.push_back({{"name", "kworkflow"}, {"prefix", "/kworkflow"}});
+        std::ofstream out(p);
+        if (out) out << j.dump(2);
+    }
+    ShellExecuteW(nullptr, L"open", L"notepad.exe", p.wstring().c_str(), nullptr, SW_SHOW);
+}
+
+static void load_quick_replies() {
+    fs::path p = app.exe_dir / "quick_replies.json";
+    if (!fs::exists(p)) {
+        nlohmann::json j = nlohmann::json::array();
+        for (auto& s : {"\xe7\xbb\xa7\xe7\xbb\xad", "\xe7\xa1\xae\xe8\xae\xa4", "\xe5\x8f\x96\xe6\xb6\x88", "\xe9\x87\x8d\xe8\xaf\x95", "\xe8\xb7\xb3\xe8\xbf\x87"})
+            j.push_back(s);
+        std::ofstream out(p);
+        if (out) out << j.dump(2);
+    }
+    g_quick_replies.clear();
+    std::error_code ec;
+    g_qr_file_time = fs::last_write_time(p, ec);
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return;
+    try {
+        auto j = nlohmann::json::parse(f);
+        for (auto& item : j) {
+            if (item.is_string()) {
+                std::wstring w = utf8_to_wide(item.get<std::string>());
+                if (!w.empty()) g_quick_replies.push_back(std::move(w));
+            }
+        }
+    } catch (...) {}
+}
+
+static void reload_qr_if_changed() {
+    fs::path p = app.exe_dir / "quick_replies.json";
+    if (!fs::exists(p)) return;
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    if (ec || t == g_qr_file_time) return;
+    load_quick_replies();
+    RECT rc; GetClientRect(app.hwnd, &rc);
+    do_layout(rc.right, rc.bottom);
+}
+
+static void open_qr_editor() {
+    fs::path p = app.exe_dir / "quick_replies.json";
+    if (!fs::exists(p)) {
+        nlohmann::json j = nlohmann::json::array();
+        j.push_back("\xe7\xbb\xa7\xe7\xbb\xad");
+        std::ofstream out(p);
+        if (out) out << j.dump(2);
+    }
+    ShellExecuteW(nullptr, L"open", L"notepad.exe", p.wstring().c_str(), nullptr, SW_SHOW);
+}
+
+static void open_tasks_editor() {
+    fs::path p = app.exe_dir / "task.txt";
+    if (!fs::exists(p)) {
+        std::ofstream out(p);
+    }
+    ShellExecuteW(nullptr, L"open", L"notepad.exe", p.wstring().c_str(), nullptr, SW_SHOW);
+}
+
+static std::wstring extract_image_path(const std::wstring& text) {
+    std::wstring t = text;
+    while (!t.empty() && (t.front() == L' ' || t.front() == L'\t')) t.erase(t.begin());
+    while (!t.empty() && (t.back() == L' ' || t.back() == L'\t' || t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
+    if (t.size() < 5) return {};
+    std::wstring lower = t;
+    for (auto& c : lower) c = towlower(c);
+    auto endsWith = [](const std::wstring& s, const wchar_t* suffix) {
+        size_t sl = wcslen(suffix);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suffix) == 0;
+    };
+    if (endsWith(lower, L".png") || endsWith(lower, L".jpg") || endsWith(lower, L".jpeg") ||
+        endsWith(lower, L".gif") || endsWith(lower, L".bmp")) {
+        if (fs::exists(t)) return t;
+    }
+    return {};
+}
+
+static Gdiplus::Image* get_cached_image(const std::wstring& path) {
+    auto it = g_img_cache.find(path);
+    if (it != g_img_cache.end()) return it->second;
+    auto* img = Gdiplus::Image::FromFile(path.c_str());
+    if (!img || img->GetLastStatus() != Gdiplus::Ok) {
+        delete img;
+        g_img_cache[path] = nullptr;
+        return nullptr;
+    }
+    g_img_cache[path] = img;
+    return img;
+}
+
+static void load_shared_tasks() {
+    fs::path p = app.exe_dir / "task.txt";
+    g_shared_tasks.clear();
+    if (!fs::exists(p)) return;
+    std::error_code ec;
+    g_task_file_time = fs::last_write_time(p, ec);
+    std::ifstream f(p);
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        TaskItem t;
+        t.id = g_next_task_id++;
+        if (line.rfind("[done] ", 0) == 0) {
+            t.status = "done";
+            line = line.substr(7);
+        } else if (line.rfind("[running] ", 0) == 0) {
+            t.status = "running";
+            line = line.substr(10);
+        } else {
+            t.status = "pending";
+        }
+        t.text = utf8_to_wide(line);
+        if (!t.text.empty()) g_shared_tasks.push_back(std::move(t));
+    }
+}
+
+static void save_shared_tasks() {
+    fs::path p = app.exe_dir / "task.txt";
+    std::ofstream out(p, std::ios::trunc);
+    if (!out) return;
+    for (auto& t : g_shared_tasks) {
+        if (t.status == "done")
+            out << "[done] ";
+        else if (t.status == "running")
+            out << "[running] ";
+        out << wide_to_utf8(t.text) << "\n";
+    }
+    std::error_code ec;
+    g_task_file_time = fs::last_write_time(p, ec);
+}
+
+static void reload_tasks_if_changed() {
+    fs::path p = app.exe_dir / "task.txt";
+    if (!fs::exists(p)) return;
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    if (ec || t == g_task_file_time) return;
+    load_shared_tasks();
+}
+
 static const UINT IDM_EDIT   = 301;
 static const UINT IDM_DELETE = 302;
 static const UINT IDM_COPY   = 303;
@@ -331,7 +573,6 @@ static bool load_new_ai_replies(SessionData& sd) {
             if (content.find("timed out") != std::string::npos) continue;
 
             std::wstring wtext = utf8_to_wide(content);
-            if (wtext.size() > 500) wtext = wtext.substr(0, 497) + L"...";
             sd.chat.push_back({ wtext, parse_time_from_log(line), Status::SENT, Role::ASSISTANT });
             added = true;
         }
@@ -431,20 +672,33 @@ static int item_height(int idx, int w) {
     auto* sd = cur_session();
     if (!sd || idx < 0 || idx >= (int)sd->chat.size()) return dpi_scale(50);
     auto& item = sd->chat[idx];
-    bool is_ai = (item.role == Role::ASSISTANT);
     int px = dpi_scale(16);
     int max_bw = (int)(w * 0.75);
     int tw = max_bw - px * 2;
     if (tw < dpi_scale(60)) tw = dpi_scale(60);
 
+    int img_h = 0;
+    std::wstring img_path = extract_image_path(item.text);
+    if (!img_path.empty()) {
+        auto* img = get_cached_image(img_path);
+        if (img) {
+            int iw = img->GetWidth(), ih = img->GetHeight();
+            int max_w = tw, max_h = dpi_scale(200);
+            if (iw > max_w) { ih = ih * max_w / iw; iw = max_w; }
+            if (ih > max_h) { iw = iw * max_h / ih; ih = max_h; }
+            img_h = ih + dpi_scale(4);
+        }
+    }
+
     HDC hdc = GetDC(app.hwnd_list);
     SelectObject(hdc, app.font);
     RECT rc = {0, 0, tw, 0};
-    DrawTextW(hdc, item.text.c_str(), -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL);
+    if (img_path.empty())
+        DrawTextW(hdc, item.text.c_str(), -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL);
     ReleaseDC(app.hwnd_list, hdc);
 
     int tag_h = dpi_scale(22);
-    return rc.bottom + px * 2 + tag_h + dpi_scale(12);
+    return rc.bottom + img_h + px * 2 + tag_h + dpi_scale(12);
 }
 
 static void paint_chat_item(DRAWITEMSTRUCT* dis) {
@@ -501,9 +755,24 @@ static void paint_chat_item(DRAWITEMSTRUCT* dis) {
 
     RECT text_rc = { bubble.left + px, bubble.top + py,
                      bubble.right - px, bubble.bottom - py - tag_h };
-    SetTextColor(hdc, CLR_TEXT);
-    SelectObject(hdc, app.font);
-    DrawTextW(hdc, item.text.c_str(), -1, &text_rc, DT_WORDBREAK | DT_EDITCONTROL);
+
+    std::wstring img_path = extract_image_path(item.text);
+    if (!img_path.empty()) {
+        auto* img = get_cached_image(img_path);
+        if (img) {
+            int iw = img->GetWidth(), ih = img->GetHeight();
+            int max_w = text_rc.right - text_rc.left, max_h = dpi_scale(200);
+            if (iw > max_w) { ih = ih * max_w / iw; iw = max_w; }
+            if (ih > max_h) { iw = iw * max_h / ih; ih = max_h; }
+            Gdiplus::Graphics g(hdc);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.DrawImage(img, (INT)text_rc.left, (INT)text_rc.top, iw, ih);
+        }
+    } else {
+        SetTextColor(hdc, CLR_TEXT);
+        SelectObject(hdc, app.font);
+        DrawTextW(hdc, item.text.c_str(), -1, &text_rc, DT_WORDBREAK | DT_EDITCONTROL);
+    }
 
     int tag_y = bubble.bottom - py - dpi_scale(16);
 
@@ -590,6 +859,8 @@ static void paint_session_item(DRAWITEMSTRUCT* dis) {
 // ============================================================
 
 static void rebuild_chat() {
+    if (g_hwnd_overlay) ShowWindow(g_hwnd_overlay, SW_HIDE);
+    g_overlay_idx = -1;
     auto* sd = cur_session();
     int top = (int)SendMessageW(app.hwnd_list, LB_GETTOPINDEX, 0, 0);
     SendMessageW(app.hwnd_list, WM_SETREDRAW, FALSE, 0);
@@ -641,6 +912,94 @@ static void select_session(int idx) {
 }
 
 // ============================================================
+// Text overlay (selectable text like WeChat)
+// ============================================================
+
+static bool calc_bubble_text_rect(int idx, RECT& out_text) {
+    auto* sd = cur_session();
+    if (!sd || idx < 0 || idx >= (int)sd->chat.size()) return false;
+    auto& item = sd->chat[idx];
+    bool is_ai = (item.role == Role::ASSISTANT);
+
+    RECT item_rc;
+    SendMessageW(app.hwnd_list, LB_GETITEMRECT, idx, (LPARAM)&item_rc);
+    int item_w = item_rc.right - item_rc.left;
+
+    int px = dpi_scale(16);
+    int py = dpi_scale(12);
+    int max_bw = (int)(item_w * 0.75);
+    int tw = max_bw - px * 2;
+    if (tw < dpi_scale(60)) tw = dpi_scale(60);
+
+    HDC hdc = GetDC(app.hwnd_list);
+    SelectObject(hdc, app.font);
+    RECT mrc = {0, 0, tw, 0};
+    DrawTextW(hdc, item.text.c_str(), -1, &mrc, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL);
+    int text_h = mrc.bottom;
+    int text_w = mrc.right;
+    ReleaseDC(app.hwnd_list, hdc);
+
+    int bubble_w = text_w + px * 2;
+    if (bubble_w > max_bw) bubble_w = max_bw;
+    int min_w = dpi_scale(120);
+    if (bubble_w < min_w) bubble_w = min_w;
+
+    int tag_h = dpi_scale(22);
+    int bubble_h = text_h + py * 2 + tag_h;
+
+    RECT bubble;
+    if (is_ai) {
+        int ml = dpi_scale(16);
+        bubble = { item_rc.left + ml, item_rc.top + dpi_scale(6),
+                   item_rc.left + ml + bubble_w, item_rc.top + dpi_scale(6) + bubble_h };
+    } else {
+        int mr = dpi_scale(16);
+        bubble = { item_rc.right - mr - bubble_w, item_rc.top + dpi_scale(6),
+                   item_rc.right - mr, item_rc.top + dpi_scale(6) + bubble_h };
+    }
+
+    out_text = { bubble.left + px, bubble.top + py,
+                 bubble.right - px, bubble.bottom - py - tag_h };
+    return true;
+}
+
+static void hide_text_overlay() {
+    if (g_hwnd_overlay && IsWindowVisible(g_hwnd_overlay))
+        ShowWindow(g_hwnd_overlay, SW_HIDE);
+    g_overlay_idx = -1;
+}
+
+static void show_text_overlay(int idx) {
+    auto* sd = cur_session();
+    if (!sd || idx < 0 || idx >= (int)sd->chat.size()) {
+        hide_text_overlay();
+        return;
+    }
+    RECT text_rc;
+    if (!calc_bubble_text_rect(idx, text_rc)) {
+        hide_text_overlay();
+        return;
+    }
+    RECT list_rc;
+    GetClientRect(app.hwnd_list, &list_rc);
+    if (text_rc.top < 0 || text_rc.bottom > list_rc.bottom) {
+        hide_text_overlay();
+        return;
+    }
+    MapWindowPoints(app.hwnd_list, app.hwnd, (POINT*)&text_rc, 2);
+
+    g_overlay_idx = idx;
+    g_overlay_is_ai = (sd->chat[idx].role == Role::ASSISTANT);
+
+    SetWindowTextW(g_hwnd_overlay, sd->chat[idx].text.c_str());
+    MoveWindow(g_hwnd_overlay, text_rc.left, text_rc.top,
+               text_rc.right - text_rc.left, text_rc.bottom - text_rc.top, TRUE);
+    ShowWindow(g_hwnd_overlay, SW_SHOW);
+    SetWindowPos(g_hwnd_overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    InvalidateRect(g_hwnd_overlay, nullptr, TRUE);
+}
+
+// ============================================================
 // Actions
 // ============================================================
 
@@ -652,14 +1011,22 @@ static void do_submit() {
     GetWindowTextW(app.hwnd_edit, &text[0], len + 1);
     std::string utf8 = flatten(wide_to_utf8(text));
     if (utf8.empty()) return;
-    std::string prefix = flatten(load_prompt_prefix());
+    std::string prefix;
+    if (g_active_cmd >= 0 && g_active_cmd < (int)g_commands.size())
+        prefix = g_commands[g_active_cmd].prefix;
+    if (prefix.empty())
+        prefix = flatten(load_prompt_prefix());
     std::string to_send = prefix.empty() ? utf8 : (prefix + " " + utf8);
     if (!append_task_to_session(*sd, to_send)) return;
 
     std::wstring d = text;
     for (auto& c : d) if (c == L'\r' || c == L'\n') c = L' ';
-    if (d.size() > 300) d = d.substr(0, 297) + L"...";
     sd->chat.push_back({ d, now_str(), Status::PENDING, Role::USER });
+    if (g_input_history.empty() || g_input_history.back() != text)
+        g_input_history.push_back(text);
+    if (g_input_history.size() > 100) g_input_history.erase(g_input_history.begin());
+    g_history_pos = -1;
+    g_history_draft.clear();
     SetWindowTextW(app.hwnd_edit, L"");
     SetFocus(app.hwnd_edit);
     rebuild_chat(); remeasure(); scroll_end();
@@ -718,28 +1085,83 @@ static void do_layout(int cw, int ch) {
     int pad = dpi_scale(14);
     int input_h = dpi_scale(88);
     int send_sz = dpi_scale(38);
-    int bar_h = input_h + pad * 2 + dpi_scale(2);
+    int cmd_h = g_commands.empty() ? 0 : dpi_scale(36);
+    int qr_h = g_quick_replies.empty() ? 0 : dpi_scale(32);
+    int search_h = g_search_visible ? dpi_scale(36) : 0;
+    int frame_h = input_h + cmd_h + pad * 2;
+    int bar_h = frame_h + qr_h + dpi_scale(2);
 
     app.sidebar_w = dpi_scale(220);
     int right_x = app.sidebar_w;
     int right_w = cw - app.sidebar_w;
-    int list_h = ch - bar_h;
+    int list_h = ch - bar_h - search_h;
 
     MoveWindow(app.hwnd_sess, 0, 0, app.sidebar_w, ch, TRUE);
-    MoveWindow(app.hwnd_list, right_x, 0, right_w, list_h, TRUE);
 
-    int fy = list_h + dpi_scale(1);
+    int search_y = 0;
+    if (g_search_visible && g_hwnd_search) {
+        MoveWindow(g_hwnd_search, right_x + m, dpi_scale(4), right_w - m * 2, dpi_scale(28), TRUE);
+        ShowWindow(g_hwnd_search, SW_SHOW);
+        search_y = search_h;
+    } else if (g_hwnd_search) {
+        ShowWindow(g_hwnd_search, SW_HIDE);
+    }
+
+    MoveWindow(app.hwnd_list, right_x, search_y, right_w, list_h, TRUE);
+
     int fx = right_x + m;
     int fw = right_w - m * 2;
-    int fh = input_h + pad * 2;
+
+    int qr_y = search_y + list_h + dpi_scale(2);
+    g_qr_bar_rect = { fx, qr_y, fx + fw, qr_y + qr_h };
+    g_qr_chip_rects.clear();
+    if (!g_quick_replies.empty()) {
+        HDC hdc = GetDC(app.hwnd);
+        SelectObject(hdc, app.font_tag);
+        int cx = fx + dpi_scale(4);
+        int cy = qr_y + dpi_scale(2);
+        int chip_h = dpi_scale(26);
+        int gap = dpi_scale(6);
+        for (auto& qr : g_quick_replies) {
+            SIZE sz;
+            GetTextExtentPoint32W(hdc, qr.c_str(), (int)qr.size(), &sz);
+            int chip_w = sz.cx + dpi_scale(20);
+            g_qr_chip_rects.push_back({ cx, cy, cx + chip_w, cy + chip_h });
+            cx += chip_w + gap;
+        }
+        ReleaseDC(app.hwnd, hdc);
+    }
+
+    int fy = qr_y + qr_h;
+    int fh = frame_h;
+
+    g_cmd_bar_rect = { fx + pad, fy + pad, fx + fw - pad, fy + pad + cmd_h };
+
+    g_cmd_chip_rects.clear();
+    if (!g_commands.empty()) {
+        HDC hdc = GetDC(app.hwnd);
+        SelectObject(hdc, app.font_sm);
+        int cx = g_cmd_bar_rect.left + dpi_scale(4);
+        int cy = g_cmd_bar_rect.top + dpi_scale(4);
+        int chip_h = dpi_scale(28);
+        int gap = dpi_scale(8);
+        for (auto& cmd : g_commands) {
+            SIZE sz;
+            GetTextExtentPoint32W(hdc, cmd.name.c_str(), (int)cmd.name.size(), &sz);
+            int chip_w = sz.cx + dpi_scale(24);
+            g_cmd_chip_rects.push_back({ cx, cy, cx + chip_w, cy + chip_h });
+            cx += chip_w + gap;
+        }
+        ReleaseDC(app.hwnd, hdc);
+    }
 
     int edit_x = fx + pad;
-    int edit_y = fy + pad;
+    int edit_y = fy + pad + cmd_h;
     int edit_w = fw - pad * 2 - send_sz - dpi_scale(12);
     MoveWindow(app.hwnd_edit, edit_x, edit_y, edit_w, input_h, TRUE);
 
     int sx = fx + fw - pad - send_sz;
-    int sy = fy + pad + (input_h - send_sz) / 2;
+    int sy = fy + pad + cmd_h + (input_h - send_sz) / 2;
     MoveWindow(app.hwnd_send, sx, sy, send_sz, send_sz, TRUE);
 
     app.input_frame = { fx, fy, fx + fw, fy + fh };
@@ -754,6 +1176,32 @@ static void do_layout(int cw, int ch) {
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && wp == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000)) { do_submit(); return 0; }
+    if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN) && !g_input_history.empty()) {
+        if (wp == VK_UP) {
+            if (g_history_pos < 0) {
+                int len = GetWindowTextLengthW(h);
+                g_history_draft.resize(len);
+                if (len) GetWindowTextW(h, &g_history_draft[0], len + 1);
+                g_history_pos = (int)g_input_history.size() - 1;
+            } else if (g_history_pos > 0) {
+                g_history_pos--;
+            }
+            SetWindowTextW(h, g_input_history[g_history_pos].c_str());
+            SendMessageW(h, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+            return 0;
+        }
+        if (wp == VK_DOWN && g_history_pos >= 0) {
+            g_history_pos++;
+            if (g_history_pos >= (int)g_input_history.size()) {
+                g_history_pos = -1;
+                SetWindowTextW(h, g_history_draft.c_str());
+            } else {
+                SetWindowTextW(h, g_input_history[g_history_pos].c_str());
+            }
+            SendMessageW(h, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+            return 0;
+        }
+    }
     if (msg == WM_PASTE) {
         if (IsClipboardFormatAvailable(CF_HDROP)) {
             if (!OpenClipboard(h)) return 0;
@@ -791,6 +1239,135 @@ static LRESULT CALLBACK sess_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     return CallWindowProcW(g_orig_sess, h, msg, wp, lp);
+}
+
+static LRESULT CALLBACK list_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL)
+        hide_text_overlay();
+    if (msg == WM_LBUTTONDOWN) {
+        hide_text_overlay();
+        LRESULT r = CallWindowProcW(g_orig_list, h, msg, wp, lp);
+        int sel = (int)SendMessageW(h, LB_GETCURSEL, 0, 0);
+        if (sel >= 0) show_text_overlay(sel);
+        return r;
+    }
+    return CallWindowProcW(g_orig_list, h, msg, wp, lp);
+}
+
+static LRESULT CALLBACK overlay_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KILLFOCUS)
+        hide_text_overlay();
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        hide_text_overlay();
+        SetFocus(app.hwnd_edit);
+        return 0;
+    }
+    return CallWindowProcW(g_orig_overlay, h, msg, wp, lp);
+}
+
+static void toggle_search() {
+    g_search_visible = !g_search_visible;
+    RECT rc; GetClientRect(app.hwnd, &rc);
+    do_layout(rc.right, rc.bottom);
+    if (g_search_visible && g_hwnd_search) {
+        SetFocus(g_hwnd_search);
+        SendMessageW(g_hwnd_search, EM_SETSEL, 0, -1);
+    } else {
+        SetFocus(app.hwnd_edit);
+    }
+}
+
+static void do_search_next() {
+    if (!g_hwnd_search) return;
+    int len = GetWindowTextLengthW(g_hwnd_search);
+    if (!len) return;
+    std::wstring text(len, L'\0');
+    GetWindowTextW(g_hwnd_search, &text[0], len + 1);
+    for (auto& c : text) c = towlower(c);
+    auto* sd = cur_session();
+    if (!sd) return;
+    int start = (int)SendMessageW(app.hwnd_list, LB_GETCURSEL, 0, 0) + 1;
+    for (int i = 0; i < (int)sd->chat.size(); i++) {
+        int idx = (start + i) % (int)sd->chat.size();
+        std::wstring lower = sd->chat[idx].text;
+        for (auto& c : lower) c = towlower(c);
+        if (lower.find(text) != std::wstring::npos) {
+            SendMessageW(app.hwnd_list, LB_SETCURSEL, idx, 0);
+            SendMessageW(app.hwnd_list, LB_SETTOPINDEX, idx, 0);
+            return;
+        }
+    }
+}
+
+static LRESULT CALLBACK search_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) { do_search_next(); return 0; }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { toggle_search(); return 0; }
+    return CallWindowProcW(g_orig_search, h, msg, wp, lp);
+}
+
+static void do_quick_reply(int idx) {
+    auto* sd = cur_session();
+    if (!sd || !sd->alive || idx < 0 || idx >= (int)g_quick_replies.size()) return;
+    std::string utf8 = wide_to_utf8(g_quick_replies[idx]);
+    if (utf8.empty()) return;
+    std::string prefix;
+    if (g_active_cmd >= 0 && g_active_cmd < (int)g_commands.size())
+        prefix = g_commands[g_active_cmd].prefix;
+    if (prefix.empty()) prefix = flatten(load_prompt_prefix());
+    std::string to_send = prefix.empty() ? utf8 : (prefix + " " + utf8);
+    if (!append_task_to_session(*sd, to_send)) return;
+    sd->chat.push_back({ g_quick_replies[idx], now_str(), Status::PENDING, Role::USER });
+    rebuild_chat(); remeasure(); scroll_end();
+}
+
+static void dispatch_task_to_session(SessionData& sd, TaskItem& task) {
+    std::string text = wide_to_utf8(task.text);
+    if (text.empty()) return;
+    if (!append_task_to_session(sd, text)) return;
+    task.status = "running";
+    task.session_pid = sd.info.pid;
+    save_shared_tasks();
+    sd.chat.push_back({ task.text, now_str(), Status::PENDING, Role::USER });
+    sd.idle_polls = 0;
+    if (&sd == cur_session()) { rebuild_chat(); remeasure(); scroll_end(); }
+}
+
+static void check_and_dispatch_tasks() {
+    bool changed = false;
+    for (auto& task : g_shared_tasks) {
+        if (task.status == "running") {
+            bool found = false;
+            for (auto& sd : g_sessions) {
+                if (sd.info.pid == task.session_pid) {
+                    found = true;
+                    if (pending_count(sd) == 0) {
+                        task.status = "done";
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) { task.status = "done"; changed = true; }
+        }
+    }
+
+    for (auto& sd : g_sessions) {
+        if (!sd.alive || pending_count(sd) > 0) { sd.idle_polls = 0; continue; }
+        if (!sd.chat.empty() && sd.chat.back().role == Role::ASSISTANT)
+            sd.idle_polls++;
+        else
+            sd.idle_polls = 0;
+
+        if (sd.idle_polls >= 3) {
+            for (auto& task : g_shared_tasks) {
+                if (task.status == "pending") {
+                    dispatch_task_to_session(sd, task);
+                    break;
+                }
+            }
+        }
+    }
+    if (changed) save_shared_tasks();
 }
 
 // ============================================================
@@ -842,6 +1419,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT
             | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS,
             0, (HMENU)IDC_LIST);
+        g_orig_list = (WNDPROC)SetWindowLongPtrW(app.hwnd_list, GWLP_WNDPROC, (LONG_PTR)list_proc);
+
+        g_hwnd_overlay = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(g_hwnd_overlay, WM_SETFONT, (WPARAM)app.font, TRUE);
+        SendMessageW(g_hwnd_overlay, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
+        g_orig_overlay = (WNDPROC)SetWindowLongPtrW(g_hwnd_overlay, GWLP_WNDPROC, (LONG_PTR)overlay_proc);
+        g_br_usr = CreateSolidBrush(CLR_USR_BG);
 
         app.hwnd_edit = ctrl(L"EDIT", L"",
             WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
@@ -852,7 +1438,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WS_TABSTOP | BS_OWNERDRAW, 0, (HMENU)IDC_SEND);
         g_orig_send = (WNDPROC)SetWindowLongPtrW(app.hwnd_send, GWLP_WNDPROC, (LONG_PTR)send_proc);
 
+        g_hwnd_search = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | WS_BORDER,
+            0, 0, 0, 0, hwnd, (HMENU)IDC_SEARCH, nullptr, nullptr);
+        SendMessageW(g_hwnd_search, WM_SETFONT, (WPARAM)app.font, TRUE);
+        SendMessageW(g_hwnd_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"\U0001F50D Search... (Ctrl+F)");
+        g_orig_search = (WNDPROC)SetWindowLongPtrW(g_hwnd_search, GWLP_WNDPROC, (LONG_PTR)search_proc);
+
         DragAcceptFiles(hwnd, TRUE);
+        load_commands();
+        load_quick_replies();
+        load_shared_tasks();
         RECT rc; GetClientRect(hwnd, &rc);
 
         reload_sessions();
@@ -869,6 +1465,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         if (wp != IDT_POLL) break;
 
+        reload_commands_if_changed();
+        reload_qr_if_changed();
+        reload_tasks_if_changed();
+
         int prev_count = (int)g_sessions.size();
         reload_sessions();
         if ((int)g_sessions.size() != prev_count) {
@@ -880,12 +1480,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         bool chat_changed = false;
+        bool any_ai_added = false;
         for (int i = 0; i < (int)g_sessions.size(); i++) {
             auto& sd = g_sessions[i];
             int old_p = pending_count(sd);
             int old_n = (int)sd.chat.size();
             refresh_statuses(sd);
             bool ai_added = load_new_ai_replies(sd);
+            if (ai_added) any_ai_added = true;
             if (ai_added && i != g_sel_session) sd.unread++;
             if (i == g_sel_session && (old_p != pending_count(sd) || old_n != (int)sd.chat.size())) {
                 chat_changed = true;
@@ -893,6 +1495,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else { rebuild_chat(); remeasure(); }
             }
         }
+        if (any_ai_added && GetForegroundWindow() != app.hwnd) {
+            FLASHWINFO fi = {};
+            fi.cbSize = sizeof(fi);
+            fi.hwnd = app.hwnd;
+            fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+            fi.uCount = 3;
+            FlashWindowEx(&fi);
+            MessageBeep(MB_ICONINFORMATION);
+        }
+
+        check_and_dispatch_tasks();
 
         if (!chat_changed) {
             InvalidateRect(app.hwnd_sess, nullptr, TRUE);
@@ -912,6 +1525,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_SIZE: do_layout(LOWORD(lp), HIWORD(lp)); return 0;
+
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        for (int i = 0; i < (int)g_cmd_chip_rects.size(); i++) {
+            if (PtInRect(&g_cmd_chip_rects[i], pt)) {
+                g_active_cmd = (g_active_cmd == i) ? -1 : i;
+                InvalidateRect(hwnd, &app.input_frame, TRUE);
+                SetFocus(app.hwnd_edit);
+                return 0;
+            }
+        }
+        for (int i = 0; i < (int)g_qr_chip_rects.size(); i++) {
+            if (PtInRect(&g_qr_chip_rects[i], pt)) {
+                do_quick_reply(i);
+                return 0;
+            }
+        }
+        break;
+    }
 
     case WM_ERASEBKGND: {
         RECT rc; GetClientRect(hwnd, &rc);
@@ -942,6 +1574,32 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int r = dpi_scale(24);
             int pw = app.edit_focus ? 2 : 1;
             draw_rounded_rect(hdc, app.input_frame, r, CLR_BG, bc, pw);
+        }
+        if (!g_commands.empty() && g_cmd_chip_rects.size() == g_commands.size()) {
+            SetBkMode(hdc, TRANSPARENT);
+            for (int i = 0; i < (int)g_commands.size(); i++) {
+                RECT chip = g_cmd_chip_rects[i];
+                bool sel = (i == g_active_cmd);
+                COLORREF fill = sel ? CLR_ACCENT : CLR_BG;
+                COLORREF bdr  = sel ? CLR_ACCENT : CLR_INPUT_BDR;
+                COLORREF tc   = sel ? RGB(255, 255, 255) : CLR_TEXT;
+                draw_rounded_rect(hdc, chip, dpi_scale(14), fill, bdr, 1);
+                SetTextColor(hdc, tc);
+                SelectObject(hdc, app.font_sm);
+                DrawTextW(hdc, g_commands[i].name.c_str(), -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+        if (!g_quick_replies.empty() && g_qr_chip_rects.size() == g_quick_replies.size()) {
+            SetBkMode(hdc, TRANSPARENT);
+            for (int i = 0; i < (int)g_quick_replies.size(); i++) {
+                RECT chip = g_qr_chip_rects[i];
+                COLORREF fill = CLR_BG;
+                COLORREF bdr  = CLR_ACCENT;
+                draw_rounded_rect(hdc, chip, dpi_scale(13), fill, bdr, 1);
+                SetTextColor(hdc, CLR_ACCENT);
+                SelectObject(hdc, app.font_tag);
+                DrawTextW(hdc, g_quick_replies[i].c_str(), -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
         }
         EndPaint(hwnd, &ps); return 0;
     }
@@ -1000,6 +1658,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDM_DELETE) do_delete((int)SendMessageW(app.hwnd_list, LB_GETCURSEL, 0, 0));
         if (id == IDM_COPY)   do_copy((int)SendMessageW(app.hwnd_list, LB_GETCURSEL, 0, 0));
         if (id == IDM_SET_PROMPT) open_prompt_editor();
+        if (id == IDM_SET_COMMANDS) open_commands_editor();
+        if (id == IDM_SET_QR) open_qr_editor();
+        if (id == IDM_SET_TASKS) open_tasks_editor();
         return 0;
     }
 
@@ -1020,12 +1681,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, IDM_SET_PROMPT, L"\u2699  Set Prompt Prefix");
+                AppendMenuW(m, MF_STRING, IDM_SET_COMMANDS, L"\u2699  Set Commands");
+                AppendMenuW(m, MF_STRING, IDM_SET_QR, L"\u2699  Set Quick Replies");
+                AppendMenuW(m, MF_STRING, IDM_SET_TASKS, L"\u2699  Set Tasks");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(m);
             } else {
                 POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, IDM_SET_PROMPT, L"\u2699  Set Prompt Prefix");
+                AppendMenuW(m, MF_STRING, IDM_SET_COMMANDS, L"\u2699  Set Commands");
+                AppendMenuW(m, MF_STRING, IDM_SET_QR, L"\u2699  Set Quick Replies");
+                AppendMenuW(m, MF_STRING, IDM_SET_TASKS, L"\u2699  Set Tasks");
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(m);
             }
@@ -1033,6 +1700,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_CTLCOLORSTATIC: {
+        if ((HWND)lp == g_hwnd_overlay) {
+            COLORREF bg = g_overlay_is_ai ? CLR_AI_BG : CLR_USR_BG;
+            SetBkColor((HDC)wp, bg);
+            SetTextColor((HDC)wp, CLR_TEXT);
+            return (LRESULT)(g_overlay_is_ai ? app.br_bg : g_br_usr);
+        }
+        break;
+    }
     case WM_CTLCOLOREDIT: {
         SetBkColor((HDC)wp, CLR_BG); SetTextColor((HDC)wp, CLR_TEXT);
         return (LRESULT)app.br_bg;
@@ -1059,6 +1735,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (app.br_ai) DeleteObject(app.br_ai);
         if (app.br_bar) DeleteObject(app.br_bar);
         if (app.br_sidebar) DeleteObject(app.br_sidebar);
+        if (g_br_usr) DeleteObject(g_br_usr);
+        for (auto& p : g_img_cache) delete p.second;
+        g_img_cache.clear();
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1104,6 +1783,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_TAB) {
             HWND f = GetFocus(), n = GetNextDlgTabItem(app.hwnd, f, GetKeyState(VK_SHIFT) & 0x8000);
             if (n) { SetFocus(n); continue; }
+        }
+        if (m.message == WM_KEYDOWN && m.wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            toggle_search();
+            continue;
         }
         TranslateMessage(&m); DispatchMessageW(&m);
     }
