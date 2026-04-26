@@ -249,8 +249,8 @@ static void proto_tools_call(const json& msg)
     }
 
     if (has_taskqueue) {
-        req.created_at = GetTickCount64();
-        g_pending.push_back(std::move(req));
+        log_write("NO_PENDING", "no queued messages, returning immediately");
+        request_respond(req, "", "NO_PENDING");
         return;
     }
 
@@ -333,7 +333,9 @@ static DWORD calc_auto_reply_timeout()
     AutoReplyRule rule;
     bool oneshot;
     if (!auto_reply_peek(g_exe_dir, g_loop_index, rule, oneshot, oneshot_fn)) {
-        return INFINITE;
+        int elapsed = (int)(GetTickCount64() - g_pending.front().created_at);
+        int remaining = 3000 - elapsed;
+        return remaining <= 0 ? 0 : (DWORD)remaining;
     }
 
     if (rule.timeout_seconds == 0)
@@ -375,6 +377,12 @@ static void handle_auto_reply_timeout()
         auto& r = g_pending.front();
 
         if (!has_rule) {
+            int elapsed = (int)(now - r.created_at);
+            if (elapsed >= 3000) {
+                request_respond(r, "", "POLL_TIMEOUT");
+                g_pending.erase(g_pending.begin());
+                continue;
+            }
             break;
         }
 
